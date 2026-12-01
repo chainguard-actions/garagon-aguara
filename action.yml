@@ -153,7 +153,7 @@ runs:
         exit "$scan_exit"
     - name: Upload SARIF to GitHub Code Scanning
       if: always() && inputs.format == 'sarif' && inputs['upload-sarif'] == 'true'
-      uses: github/codeql-action/upload-sarif@f3712979fa5f215279b101dd0a2e3bdfb4353324 # v3
+      uses: chainguard-actions/github-codeql-action/upload-sarif@2c85b7fad9eaa6c2366e4d59898b7c625e3e28c0 # v3
       continue-on-error: true
       with:
         sarif_file: ${{ inputs.output }}
