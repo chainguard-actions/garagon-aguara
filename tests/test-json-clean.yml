@@ -1,0 +1,37 @@
+name: Test JSON format on clean directory
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - id: action
+        uses: .
+        with:
+          path: tests/fixtures/clean
+          format: json
+          output: aguara-clean.json
+          upload-sarif: 'false'
+          fail-on: critical
+      - name: Assert outputs
+        env:
+          EXIT_CODE: ${{ steps.action.outputs.exit-code }}
+          COUNT: ${{ steps.action.outputs.findings-count }}
+        run: |
+          echo "exit-code: $EXIT_CODE"
+          echo "findings-count: $COUNT"
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "FAIL: expected exit-code 0"
+            exit 1
+          fi
+          if ! [[ "$COUNT" =~ ^[0-9]+$ ]]; then
+            echo "FAIL: findings-count is not numeric"
+            exit 1
+          fi
+          if [ ! -f aguara-clean.json ]; then
+            echo "FAIL: output file missing"
+            exit 1
+          fi
+          jq -e '.findings | type == "array" or . == null' aguara-clean.json || { echo "FAIL: invalid JSON report"; cat aguara-clean.json; exit 1; }
+          echo "PASS"

@@ -1,0 +1,45 @@
+name: Test SARIF output with category and no upload
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - id: action
+        uses: .
+        with:
+          path: tests/fixtures/clean
+          format: sarif
+          output: aguara-test.sarif
+          sarif-category: test-category
+          upload-sarif: 'false'
+          verbose: 'true'
+      - name: Assert SARIF report
+        env:
+          EXIT_CODE: ${{ steps.action.outputs.exit-code }}
+          COUNT: ${{ steps.action.outputs.findings-count }}
+        run: |
+          echo "exit-code: $EXIT_CODE"
+          echo "findings-count: $COUNT"
+          if [ "$EXIT_CODE" != "0" ]; then
+            echo "FAIL: expected exit-code 0"
+            exit 1
+          fi
+          if [ ! -f aguara-test.sarif ]; then
+            echo "FAIL: SARIF file missing"
+            exit 1
+          fi
+          jq -e '.runs | length > 0' aguara-test.sarif || { echo "FAIL: no runs in SARIF"; exit 1; }
+          CAT=$(jq -r '.runs[0].automationDetails.id // empty' aguara-test.sarif)
+          echo "category: $CAT"
+          if [[ "$CAT" != test-category* ]]; then
+            echo "FAIL: expected sarif category 'test-category'"
+            exit 1
+          fi
+          EXPECTED=$(jq '[.runs[].results | length] | add // 0' aguara-test.sarif)
+          if [ "$COUNT" != "$EXPECTED" ]; then
+            echo "FAIL: findings-count $COUNT != $EXPECTED"
+            exit 1
+          fi
+          echo "PASS"
