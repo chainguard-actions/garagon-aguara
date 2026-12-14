@@ -1,9 +1,11 @@
 name: 'Aguara Security Scanner'
 description: 'Scan AI agent skills and MCP servers for security threats — prompt injection, data exfiltration, tool shadowing, and more.'
 author: 'garagon'
+
 branding:
   icon: 'shield'
   color: 'orange'
+
 inputs:
   path:
     description: 'Path to scan'
@@ -59,6 +61,7 @@ inputs:
       the binary from the same commit as action.yml and requires Go.
     required: false
     default: ''
+
 outputs:
   findings-count:
     description: 'Number of findings detected'
@@ -66,6 +69,7 @@ outputs:
   exit-code:
     description: 'Exit code from aguara scan'
     value: ${{ steps.scan.outputs.exit-code }}
+
 runs:
   using: 'composite'
   steps:
@@ -91,7 +95,7 @@ runs:
       env:
         VERSION: ${{ inputs.version }}
         INSTALL_SCRIPT_REF: ${{ inputs.install-script-ref }}
-        ACTION_REF: ${{ github.action_ref }}
+        ACTION_REF: 'v0.28.0'
         ACTION_PATH: ${{ github.action_path }}
         INSTALL_DIR: ${{ runner.temp }}/aguara-bin
         GITHUB_TOKEN: ${{ github.token }}
@@ -137,11 +141,16 @@ runs:
           curl -fsSL --max-time 30 --retry 3 --retry-connrefused \
             "https://raw.githubusercontent.com/garagon/aguara/${INSTALL_REF}/install.sh" \
             -o "$INSTALL_SCRIPT"
+          if [ ! -s "$INSTALL_SCRIPT" ]; then
+            echo "::error::Downloaded install.sh is empty"
+            exit 1
+          fi
           bash "$INSTALL_SCRIPT"
           rm -f "$INSTALL_SCRIPT"
         fi
         safe=$(printf '%s' "$INSTALL_DIR" | tr -d '\n\r')
         echo "$safe" >> "$GITHUB_PATH"
+
     - name: Run Aguara scan
       id: scan
       shell: bash
@@ -206,6 +215,7 @@ runs:
         echo "exit-code=${scan_exit}" >> "$GITHUB_OUTPUT"
 
         exit "$scan_exit"
+
     - name: Upload SARIF to GitHub Code Scanning
       if: always() && inputs.format == 'sarif' && inputs['upload-sarif'] == 'true'
       uses: chainguard-actions/github-codeql-action/upload-sarif@05a2b18f97905888db8f883471cc925f1a97a01c # v4
@@ -213,6 +223,7 @@ runs:
       with:
         sarif_file: ${{ inputs.output }}
         wait-for-processing: false
+
     - name: Propagate scan exit code
       if: always()
       shell: bash
