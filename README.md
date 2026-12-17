@@ -17,6 +17,7 @@ Hardened by [Chainguard](https://www.chainguard.dev) from the upstream action at
 | v0.28.0 | [`v0.28.0`](https://github.com/chainguard-actions/garagon-aguara/tree/v0.28.0) | [`d1fbdcb`](https://github.com/garagon/aguara/commit/d1fbdcb07ba24bab2caddf265be4c13e77ef9d45) | [`HARDENING.md`](https://github.com/chainguard-actions/garagon-aguara/blob/v0.28.0/HARDENING.md) |
 | v0.29.0 | [`v0.29.0`](https://github.com/chainguard-actions/garagon-aguara/tree/v0.29.0) | [`0e3699f`](https://github.com/garagon/aguara/commit/0e3699fc90b4d88db77e678265d03b90548bfd9a) | [`HARDENING.md`](https://github.com/chainguard-actions/garagon-aguara/blob/v0.29.0/HARDENING.md) |
 | v0.30.0 | [`v0.30.0`](https://github.com/chainguard-actions/garagon-aguara/tree/v0.30.0) | [`ff3793d`](https://github.com/garagon/aguara/commit/ff3793deeca25739e0a87269346c5fb41f590d89) | [`HARDENING.md`](https://github.com/chainguard-actions/garagon-aguara/blob/v0.30.0/HARDENING.md) |
+| v0.31.0 | [`v0.31.0`](https://github.com/chainguard-actions/garagon-aguara/tree/v0.31.0) | [`8e8c6a1`](https://github.com/garagon/aguara/commit/8e8c6a1bbf9de05969d6454bbaac8c84dc16fb23) | [`HARDENING.md`](https://github.com/chainguard-actions/garagon-aguara/blob/v0.31.0/HARDENING.md) |
 | v1 | [`v1`](https://github.com/chainguard-actions/garagon-aguara/tree/v1) | [`e9f9f6e`](https://github.com/garagon/aguara/commit/e9f9f6e9bc0acc3237830765a870308c2f37e812) | — |
 
 ## Privacy
