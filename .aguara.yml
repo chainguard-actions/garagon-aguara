@@ -1,0 +1,46 @@
+# .aguara.yml -- self-scan configuration for the Aguara repository.
+#
+# This file is specific to THIS repo, not a template for Aguara consumers.
+# Aguara is a security scanner, so by design its own source contains:
+#   - attack pattern signatures embedded in rule YAMLs (internal/rules/builtin/)
+#   - attack payloads used as fixtures by Go tests
+#   - documentation that shows example attacks when explaining detections
+#
+# This file scopes self-scans of a checkout so contributors get a useful
+# signal-to-noise ratio. It is read only from the scan root: scanning a
+# subdirectory directly (for example `aguara scan internal/rules/builtin`),
+# passing `--ci` or `--project-policy ignore`, or running in a detected CI
+# environment scans without these exclusions.
+
+ignore:
+  # Rule definitions. Each rule ships its own true_positive examples so the
+  # self-test suite can assert detection; those examples are real payloads
+  # and trigger the rules that produced them.
+  - internal/rules/builtin/**
+
+  # Optional integration fixtures with malicious and benign scenarios, read
+  # by `internal/scanner/integration_test.go` from a root testdata/
+  # directory. The directory is gitignored and not part of a clone; the
+  # tests skip when it is absent.
+  - testdata/**
+
+  # Gitignored local working directories (see .gitignore). Not part of a
+  # clone; excluded so a working-tree self-scan matches a clean checkout.
+  - sandbox/**
+  - scripts/**
+  - DOCS/**
+
+  # Release notes, rule docs and the user guides quote attack patterns when
+  # describing what each fix or rule detects.
+  - CHANGELOG.md
+  - RULES.md
+  - README.md
+  - doc/**
+
+  # Compiled binaries produced by `make build` and `go test -c`. Aguara's
+  # built-in binary extension filter skips `.exe`/`.so`/etc. but not Go's
+  # extensionless outputs or the `.test` binaries go produces. go:embed
+  # pulls every rule YAML into the binary image, so scanning the raw bytes
+  # re-discovers every attack signature.
+  - aguara
+  - "*.test"

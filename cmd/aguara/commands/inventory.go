@@ -1,0 +1,802 @@
+package commands
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/garagon/aguara/discover"
+	"github.com/garagon/aguara/internal/output"
+)
+
+func init() {
+	cmd := &cobra.Command{
+		Use:     "inventory [directory]",
+		GroupID: groupScan,
+		Short:   "Review MCP settings, tools, prompts, skills and recorded requests offline",
+		Long: `Read supported user configuration files, or just the project directory given.
+Settings show declarations and filters, not effective permissions or calls.
+With a directory, --compare-to checks for changes to MCP approvals, filters,
+server targets and policies across two copies of a project. Use --user-snapshots
+with two explicit home-directory copies to compare user settings instead.
+With --capture, inspect one local export of tools, prompts or remote skills.
+Add --compare-to to compare listings for the same client and access context.
+With --calls, summarize a minimized tool request export. Add --capture to
+check which requested tools appeared in a listing from the same window.
+With --docker-profile, inspect an exported Docker MCP profile or compare two
+exports of the same profile. These file modes do not consult installed clients.
+No recursive search, server startup, network access or project settings execution.
+A partial inventory writes its report and exits 2. For settings comparisons,
+it lists skipped files separately and shows changes only in files it could
+compare in full.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: runInventory,
+	}
+	addFormatFlag(cmd, "terminal", "json")
+	addOutputFlag(cmd)
+	cmd.Flags().String("capture", "", "Read a local MCP tool, prompt or skill capture")
+	cmd.Flags().String("calls", "", "Read a minimized MCP call export, optionally alongside --capture")
+	cmd.Flags().String("docker-profile", "", "Read a local Docker MCP Toolkit profile export (YAML or JSON)")
+	cmd.Flags().String("compare-to", "", "Earlier settings directory, MCP capture or Docker MCP profile export")
+	cmd.Flags().Bool("user-snapshots", false, "Compare two explicit copies of user settings instead of project settings")
+	rootCmd.AddCommand(cmd)
+}
+
+func runInventory(cmd *cobra.Command, args []string) error {
+	var dir string
+	if len(args) == 1 {
+		if args[0] == "" {
+			return errors.New("a project directory is required when passing a path")
+		}
+		dir = args[0]
+	}
+	var report *discover.InventoryReport
+	var err error
+	user, _ := cmd.Flags().GetBool("user-snapshots")
+	docker := cmd.Flags().Changed("docker-profile")
+	calls := cmd.Flags().Changed("calls")
+	if calls && (docker || user || dir != "" || cmd.Flags().Changed("compare-to")) {
+		return errors.New("--calls accepts a call export and optionally --capture, not settings or --compare-to")
+	}
+	if docker && (user || cmd.Flags().Changed("capture") || dir != "") {
+		return errors.New("--docker-profile requires a file and cannot be combined with a directory, --capture or --user-snapshots")
+	}
+	if user && (cmd.Flags().Changed("capture") || !cmd.Flags().Changed("compare-to") || dir == "") {
+		return errors.New("--user-snapshots requires two explicit directories and cannot be combined with --capture")
+	}
+	if calls {
+		path, _ := cmd.Flags().GetString("calls")
+		var catalog string
+		if cmd.Flags().Changed("capture") {
+			catalog, _ = cmd.Flags().GetString("capture")
+		}
+		if path == "" || (cmd.Flags().Changed("capture") && catalog == "") {
+			return errors.New("--calls and --capture each require a file when supplied")
+		}
+		if err := checkInventoryFiles(flagOutput, "call export or catalog", path, catalog); err != nil {
+			return err
+		}
+		report, err = discover.InventoryCalls(cmd.Context(), path, catalog)
+	} else if cmd.Flags().Changed("capture") || docker {
+		mode, kind := "capture", "capture"
+		if docker {
+			mode, kind = "docker-profile", "Docker MCP profile"
+		}
+		current, _ := cmd.Flags().GetString(mode)
+		if dir != "" || current == "" {
+			return fmt.Errorf("--%s requires a file and cannot be combined with a project directory", mode)
+		}
+		var previous string
+		if cmd.Flags().Changed("compare-to") {
+			previous, _ = cmd.Flags().GetString("compare-to")
+			if previous == "" {
+				return fmt.Errorf("--compare-to requires an earlier %s file", kind)
+			}
+		}
+		if err := checkInventoryFiles(flagOutput, kind, current, previous); err != nil {
+			return err
+		}
+		if docker {
+			report, err = discover.InventoryDockerProfile(cmd.Context(), current, previous)
+		} else {
+			report, err = discover.InventoryCapture(cmd.Context(), current, previous)
+		}
+	} else if cmd.Flags().Changed("compare-to") {
+		previous, _ := cmd.Flags().GetString("compare-to")
+		if dir == "" || previous == "" {
+			return errors.New("--compare-to requires --capture or two explicit directories")
+		}
+		if flagOutput != "" {
+			if err := checkInventoryOutput(flagOutput, user, dir, previous); err != nil {
+				return err
+			}
+		}
+		if user {
+			report, err = discover.InventoryUserApprovals(cmd.Context(), dir, previous)
+		} else {
+			report, err = discover.InventoryApprovals(cmd.Context(), dir, previous)
+		}
+	} else {
+		if flagOutput != "" {
+			root := dir
+			if dir == "" {
+				root, err = os.UserHomeDir()
+				if err != nil || root == "" {
+					return errors.New("cannot locate the user's home directory")
+				}
+			}
+			if err := checkInventoryOutput(flagOutput, dir == "", root); err != nil {
+				return err
+			}
+		}
+		report, err = discover.Inventory(cmd.Context(), dir)
+	}
+	if err != nil {
+		return err
+	}
+	cmd.SilenceUsage = true
+	if err := writeCommandReport(cmd, func(w io.Writer) error {
+		if flagFormat == "json" {
+			return output.EncodeJSONReport(w, reportHeader(nil), report)
+		}
+		if cmd.Flags().Changed("compare-to") && (dir != "" || docker) {
+			_, err := io.WriteString(w, approvalText(report))
+			return err
+		}
+		_, err := io.WriteString(w, inventoryText(report))
+		return err
+	}); err != nil {
+		return err
+	}
+	if report.Partial {
+		return errors.New("partial inventory: review the reported issues before relying on this report")
+	}
+	return nil
+}
+
+func checkInventoryFiles(output, kind string, inputs ...string) error {
+	if output == "" {
+		return nil
+	}
+	out, err := os.Stat(output)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("cannot check inventory output path")
+	}
+	for _, path := range inputs {
+		if path == "" {
+			continue
+		}
+		in, err := os.Stat(path)
+		if err != nil {
+			return fmt.Errorf("cannot check input %s", kind)
+		}
+		if os.SameFile(out, in) {
+			return fmt.Errorf("output must not overwrite an input %s", kind)
+		}
+	}
+	return nil
+}
+
+// Also protect a setting that does not exist yet. Resolve the parent inside
+// the project root, not by following links from an untrusted checkout.
+func checkInventoryOutput(output string, user bool, dirs ...string) error {
+	parent, err := os.Stat(filepath.Dir(output))
+	if err != nil {
+		return err
+	}
+	files := discover.ApprovalFiles()
+	if user {
+		files = discover.UserApprovalFiles()
+	}
+	for _, dir := range dirs {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return err
+		}
+		for _, file := range files {
+			profile := filepath.Base(file) == "*.md" && strings.EqualFold(filepath.Ext(output), ".md")
+			if !profile && !strings.EqualFold(filepath.Base(output), filepath.Base(file)) {
+				continue
+			}
+			folder, statErr := root.Stat(filepath.Dir(file))
+			// If the parent escapes the root, do not write through that
+			// parent even when all we could produce is a partial report.
+			if (statErr != nil && !errors.Is(statErr, os.ErrNotExist)) ||
+				(statErr == nil && os.SameFile(folder, parent)) {
+				_ = root.Close()
+				return errors.New("output must not overwrite an input configuration")
+			}
+		}
+		_ = root.Close()
+	}
+	return nil
+}
+
+func approvalText(r *discover.InventoryReport) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "MCP settings (%s)\n", r.Scope)
+	b.WriteString("Changes by file, not effective permissions or observed tool calls.\n")
+	for _, s := range r.Sources {
+		if s.IgnoredAllowGlobs > 0 {
+			fmt.Fprintf(&b, "  %s  %s  Ignored MCP allow patterns: %d (current)\n", inventoryClient(s.Client), s.File, s.IgnoredAllowGlobs)
+		}
+	}
+	d := r.ApprovalDiff
+	if r.Partial {
+		if p := r.PartialApprovalDiff; p != nil {
+			d = &p.ApprovalDiff
+			n := len(p.ComparedFiles)
+			fmt.Fprintf(&b, "Comparison incomplete: %d of %d files compared.\n", n, n+len(p.SkippedFiles))
+			b.WriteString("Skipped:\n")
+		} else {
+			b.WriteString("Comparison withheld: incomplete settings.\n")
+		}
+		for _, file := range slices.Sorted(maps.Keys(r.BaselineIssues)) {
+			fmt.Fprintf(&b, "  Earlier  %s: %s\n", file, strings.Join(r.BaselineIssues[file], ", "))
+		}
+		for _, file := range slices.Sorted(maps.Keys(r.ComparisonIssues)) {
+			fmt.Fprintf(&b, "  Comparison  %s: %s\n", file, strings.Join(r.ComparisonIssues[file], ", "))
+		}
+		for _, s := range r.Sources {
+			if len(s.Issues) > 0 {
+				fmt.Fprintf(&b, "  Current  %s: %s\n", s.File, strings.Join(s.Issues, ", "))
+			}
+		}
+		if r.PartialApprovalDiff == nil {
+			return b.String()
+		}
+	}
+	if len(d.BaselineFiles) == 0 && len(r.Sources) == 0 {
+		fmt.Fprintf(&b, "No supported %s settings found in either directory.\n", r.Scope)
+		return b.String()
+	}
+	if len(d.Changes)+len(d.Filters)+len(d.Servers)+len(d.ServerIdentityChanges)+len(d.Policies)+len(d.Selections) == 0 {
+		if r.Partial {
+			b.WriteString("The compared settings are unchanged. Skipped files remain unverified.\n")
+		} else {
+			b.WriteString("No changes to the compared approvals, filters, server declarations or policies.\n")
+		}
+	}
+	if len(d.Changes) > 0 {
+		b.WriteString("Tool approvals:\n")
+	}
+	for _, c := range d.Changes {
+		target := c.Selector
+		if c.Server != "" {
+			target = c.Server + " / server default"
+			if c.Tool != "" {
+				target = c.Server + " / " + c.Tool
+			}
+		}
+		if c.Location != "" {
+			target = c.Location + "  " + target
+		}
+		fmt.Fprintf(&b, "  %s  %s  %s: %s -> %s\n", inventoryClient(c.Client), c.File, target, approvalLabel(c.Before), approvalLabel(c.After))
+	}
+	serverLabel := func(location, server string) string {
+		if location != "" {
+			return location + "  " + server
+		}
+		return server
+	}
+	if len(d.ServerIdentityChanges) != 0 {
+		b.WriteString("Server identity changes:\n")
+		for _, c := range d.ServerIdentityChanges {
+			fields := strings.ReplaceAll(strings.Join(c.Changed, ", "), "entrypoint", "entry point")
+			fmt.Fprintf(&b, "  %s  %s  %s: %s\n", inventoryClient(c.Client), c.File, serverLabel(c.Location, c.Server), fields)
+		}
+	}
+	if len(d.Servers) != 0 {
+		b.WriteString("Server declarations:\n")
+		for _, s := range d.Servers {
+			fmt.Fprintf(&b, "  %s  %s  %s: ", inventoryClient(s.Client), s.File, serverLabel(s.Location, s.Server))
+			switch {
+			case s.Before == "absent":
+				fmt.Fprintf(&b, "added (state: %s)\n", s.After)
+			case s.After == "absent":
+				fmt.Fprintf(&b, "removed (was: %s)\n", s.Before)
+			default:
+				fmt.Fprintf(&b, "%s -> %s\n", s.Before, s.After)
+			}
+		}
+	}
+	if len(d.Filters) != 0 {
+		b.WriteString("Tool filters (not approvals):\n")
+		for _, f := range d.Filters {
+			client := inventoryClient(f.Client)
+			if f.Client == "shared-mcp" {
+				client = "Copilot CLI filter (shared file)"
+			}
+			fmt.Fprintf(&b, "  %s  %s  %s / %s: %s -> %s\n", client, f.File, f.Server, f.Filter, filterText(f.Before), filterText(f.After))
+		}
+	}
+	if len(d.Selections) > 0 {
+		b.WriteString("Server and tool selections (not approvals):\n")
+		for _, c := range d.Selections {
+			fmt.Fprintf(&b, "  %s  %s  %s: %s -> %s\n", inventoryClient(c.Client), c.File, c.Setting, filterText(c.Before), filterText(c.After))
+		}
+	}
+	if len(d.Policies) > 0 {
+		b.WriteString("Policy settings:\n")
+		for _, p := range d.Policies {
+			fmt.Fprintf(&b, "  %s  %s  %s: ", inventoryClient(p.Client), p.File, p.Setting)
+			if p.Setting == "saved_mcp_locations" {
+				fmt.Fprintf(&b, "unmatched locations with approvals (earlier: %s, current: %s)\n", p.Before, p.After)
+			} else if p.Setting == "unmatched_mcp_projects" {
+				fmt.Fprintf(&b, "unmatched projects with MCP settings (earlier: %s, current: %s)\n", p.Before, p.After)
+			} else if p.Setting == "disabled_servers" && p.Before == p.After {
+				fmt.Fprintf(&b, "excluded servers changed (count unchanged: %s)\n", p.After)
+			} else {
+				fmt.Fprintf(&b, "%s -> %s\n", p.Before, p.After)
+			}
+		}
+	}
+	if p := r.PartialApprovalDiff; p != nil {
+		b.WriteString("Compared files:\n")
+		for _, file := range p.ComparedFiles {
+			fmt.Fprintf(&b, "  %s\n", file)
+		}
+	}
+	return b.String()
+}
+
+func inventoryClient(client string) string {
+	switch client {
+	case "gitlab-duo":
+		return "GitLab Duo"
+	case "qwen-code":
+		return "Qwen Code"
+	case "kimi-code":
+		return "Kimi Code"
+	case "goose":
+		return "Goose"
+	case "claude-subagent":
+		return "Claude Code subagent"
+	case "copilot-profile":
+		return "Copilot profile"
+	case "codex-plugin":
+		return "Codex plugin"
+	case "docker-mcp":
+		return "Docker MCP Toolkit"
+	case "codex":
+		return "Codex"
+	case "claude-code":
+		return "Claude Code"
+	case "cursor":
+		return "Cursor / Grok"
+	case "grok":
+		return "Grok Terminal"
+	case "copilot-cli":
+		return "Copilot CLI"
+	case "shared-mcp":
+		return "Shared MCP"
+	case "vscode":
+		return "VS Code"
+	case "kiro":
+		return "Kiro"
+	case "cline":
+		return "Cline"
+	case "devin":
+		return "Devin"
+	case "antigravity":
+		return "Antigravity"
+	case "opencode":
+		return "OpenCode"
+	case "coderabbit":
+		return "CodeRabbit"
+	case "factory-droid":
+		return "Factory Droid"
+	case "t3-code":
+		return "T3 Code"
+	case "amp":
+		return "Amp"
+	case "warp":
+		return "Warp"
+	}
+	return client
+}
+
+func filterText(names []string) string {
+	if names == nil {
+		return "unspecified"
+	}
+	return "[" + strings.Join(names, ", ") + "]"
+}
+
+func approvalLabel(value string) string {
+	switch value {
+	case "approve_all":
+		return "all current and future tools"
+	case "selected":
+		return "named tools only"
+	case "trust_if_workspace_trusted":
+		return "skip confirmation in a trusted workspace"
+	default:
+		return value
+	}
+}
+
+func writeProfileSettings(b *strings.Builder, s discover.InventorySource) {
+	if s.PluginMCPFile != "" {
+		fmt.Fprintf(b, "  MCP configuration: %s\n", s.PluginMCPFile)
+	}
+	for _, key := range slices.Sorted(maps.Keys(s.Selections)) {
+		label := key
+		switch key {
+		case "mcpServers":
+			label = "Referenced servers"
+		case "apps":
+			label = "Registered connections"
+		case "tools", "disallowedTools":
+			label = key + " (scoped selectors only)"
+		}
+		fmt.Fprintf(b, "  %s: %s\n", label, filterText(s.Selections[key]))
+	}
+	flag := func(key string, value *bool) {
+		if value != nil {
+			fmt.Fprintf(b, "    %s: %t\n", key, *value)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(s.Inherited)) {
+		o := s.Inherited[name]
+		fmt.Fprintf(b, "  Inherited server settings: %s\n", name)
+		flag("enabled", o.Enabled)
+		flag("deferred", o.Deferred)
+		writeToolSettings(b, discover.Declaration{Allow: o.Allow, Deny: o.Deny}, false)
+	}
+	for _, key := range slices.Sorted(maps.Keys(s.Plugins)) {
+		p := s.Plugins[key]
+		fmt.Fprintf(b, "  Plugin settings: %s\n", key)
+		flag("enabled", p.Enabled)
+		for _, name := range slices.Sorted(maps.Keys(p.Overrides)) {
+			o := p.Overrides[name]
+			fmt.Fprintf(b, "  Server override: %s / %s\n", key, name)
+			flag("enabled", o.Enabled)
+			writeToolSettings(b, discover.Declaration{Allow: o.Allow, Deny: o.Deny, DefaultApprovalMode: o.DefaultApprovalMode, ToolApprovalModes: o.ToolApprovalModes}, false)
+		}
+	}
+}
+
+func writeToolSettings(b *strings.Builder, entry discover.Declaration, shared bool) {
+	if entry.DefaultApprovalMode != "" {
+		fmt.Fprintf(b, "    default approval: %s\n", approvalLabel(entry.DefaultApprovalMode))
+	}
+	for _, name := range slices.Sorted(maps.Keys(entry.ToolApprovalModes)) {
+		fmt.Fprintf(b, "    approval (%s): %s\n", name, entry.ToolApprovalModes[name])
+	}
+	for _, filter := range []struct {
+		label string
+		names []string
+	}{
+		{"allow", entry.Allow}, {"deny", entry.Deny}, {"auto-approve", entry.AutoApprove},
+	} {
+		if filter.names != nil {
+			value := strings.Join(filter.names, ", ")
+			if len(filter.names) == 0 {
+				value = "[]"
+			}
+			label := filter.label
+			if label == "allow" && shared {
+				label = "allow (Copilot CLI)"
+			}
+			fmt.Fprintf(b, "    %s: %s\n", label, value)
+		}
+	}
+}
+
+func inventoryText(r *discover.InventoryReport) string {
+	if r.Observed != nil {
+		return observedText(r.Observed)
+	}
+	if r.Advertised != nil {
+		return advertisedText(r.Advertised)
+	}
+	if r.Instructions != nil {
+		return instructionText(r.Instructions)
+	}
+	var b strings.Builder
+	count := 0
+	for _, s := range r.Sources {
+		count += len(s.Servers)
+	}
+	status := ""
+	if r.Partial {
+		status = ", partial"
+	}
+	noun := "declarations"
+	if count == 1 {
+		noun = "declaration"
+	}
+	fmt.Fprintf(&b, "Agent inventory (%s%s): %d MCP %s\n", r.Scope, status, count, noun)
+	b.WriteString("Tool availability and calls were not observed. Filters are declarations, not effective permissions.\n")
+	if len(r.Sources) == 0 {
+		b.WriteString("No supported configuration files found in this scope.\n")
+	}
+	for _, s := range r.Sources {
+		fmt.Fprintf(&b, "\n%s  %s  [%s]\n", s.Client, s.File, s.Scope)
+		writeProfileSettings(&b, s)
+		if s.Client == "coderabbit" {
+			fmt.Fprintln(&b, "  Repository policy only. Cloud connections are unknown.")
+			if s.Usage != "" {
+				fmt.Fprintf(&b, "  MCP usage: %s\n", s.Usage)
+			}
+			if s.DisabledServerCount > 0 {
+				fmt.Fprintf(&b, "  Excluded server labels: %d\n", s.DisabledServerCount)
+			}
+		}
+		if s.Client == "shared-mcp" {
+			b.WriteString("  Shared format (Claude Code / Copilot). No client attribution.\n")
+		}
+		if s.Client == "cursor" {
+			b.WriteString("  Shared format (Cursor / Grok). No client attribution.\n")
+		}
+		if s.PermissionFallback != "" {
+			fmt.Fprintf(&b, "  Global permission fallback: %s\n", s.PermissionFallback)
+		}
+		if s.IgnoredAllowGlobs > 0 {
+			fmt.Fprintf(&b, "  Ignored MCP allow patterns: %d (no literal server prefix)\n", s.IgnoredAllowGlobs)
+		}
+		for _, name := range slices.Sorted(maps.Keys(s.ServerOverrides)) {
+			fmt.Fprintf(&b, "  Override: %s / enabled: %t\n", name, s.ServerOverrides[name])
+		}
+		for _, action := range []string{"allow", "ask", "deny"} {
+			if selectors := s.MCPPermissions[action]; selectors != nil {
+				value := strings.Join(selectors, ", ")
+				if len(selectors) == 0 {
+					value = "[]"
+				}
+				fmt.Fprintf(&b, "  MCP %s: %s\n", action, value)
+			}
+		}
+		for _, entry := range s.Servers {
+			fmt.Fprintf(&b, "  %s  %s  state: %s\n", entry.Name, entry.Transport, entry.State)
+			if entry.Deferred != nil {
+				fmt.Fprintf(&b, "    deferred: %t\n", *entry.Deferred)
+			}
+			if entry.DockerGateway != "" {
+				fmt.Fprintf(&b, "    Docker MCP gateway: %s\n", entry.DockerGateway)
+			}
+			if entry.DockerSource != "" {
+				fmt.Fprintf(&b, "    Docker source: %s\n", entry.DockerSource)
+			}
+			writeToolSettings(&b, entry, s.Client == "shared-mcp")
+		}
+		for _, code := range s.Issues {
+			fmt.Fprintf(&b, "  Warning: %s\n", strings.ReplaceAll(code, "_", " "))
+		}
+	}
+	return b.String()
+}
+
+func observedText(o *discover.ObservedCalls) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "MCP requests: %s / %s  scope: %s  access profile: %s\n", o.Client, o.Server, o.Scope, o.AccessProfile)
+	fmt.Fprintf(&b, "%s to %s  (%s)\n", o.StartedAt, o.EndedAt, o.Transport)
+	if len(o.Issues) > 0 {
+		b.WriteString("Partial report.")
+		if o.CatalogWithheld {
+			b.WriteString(" Catalog comparison withheld.")
+		}
+		b.WriteByte('\n')
+		for _, code := range o.Issues {
+			fmt.Fprintf(&b, "  %s\n", callIssueText(code))
+		}
+	}
+	fmt.Fprintf(&b, "Requests: %d  Distinct tools: %d\n", o.Requests, len(o.Tools))
+	if o.ExcludedEvents > 0 {
+		fmt.Fprintf(&b, "Unmatched or ambiguous events excluded: %d\n", o.ExcludedEvents)
+	}
+	if o.ListChanged && !o.CatalogWithheld {
+		b.WriteString("A tool list change was reported during this window.\n")
+	}
+	for _, t := range o.Tools {
+		fmt.Fprintf(&b, "  %s (%d)", t.Name, t.Requests)
+		for _, item := range []struct {
+			label string
+			count int
+		}{
+			{"returned", t.Returned}, {"tool errors", t.ToolErrors}, {"RPC errors", t.RPCErrors},
+			{"input required", t.InputRequired}, {"tasks created", t.TasksCreated}, {"no response", t.Unanswered},
+		} {
+			if item.count > 0 {
+				fmt.Fprintf(&b, "  %s: %d", item.label, item.count)
+			}
+		}
+		b.WriteByte('\n')
+	}
+	if c := o.Catalog; c != nil {
+		fmt.Fprintf(&b, "\nTool list at %s\n", c.CapturedAt)
+		for _, group := range []struct {
+			label string
+			names []string
+		}{
+			{"Listed and requested", c.ListedAndRequested},
+			{"Listed without a request", c.ListedWithoutRequest},
+			{"Requested but not listed", c.RequestedNotListed},
+		} {
+			if len(group.names) > 0 {
+				fmt.Fprintf(&b, "  %s: %s\n", group.label, strings.Join(group.names, ", "))
+			}
+		}
+	}
+	b.WriteString("Requests in this export do not establish permissions or prove an external change.\n")
+	return b.String()
+}
+
+func callIssueText(code string) string {
+	switch code {
+	case "missing_response":
+		return "At least one request has no recorded response."
+	case "ambiguous_id":
+		return "An ID was reused on one connection. Export a distinct ID for each exchange."
+	case "orphan_response":
+		return "A response has no matching earlier request."
+	case "incomplete_window":
+		return "The exporter reported gaps in this window."
+	case "context_mismatch":
+		return "The files describe different contexts. Check client, server, scope, access profile and transport."
+	case "protocol_mismatch":
+		return "The protocol versions do not match."
+	case "partial_catalog":
+		return "The supplied tool list is incomplete."
+	case "catalog_kind_mismatch":
+		return "Compare tool requests with a tools/list capture, not a prompt or skill capture."
+	case "catalog_time_uncertain":
+		return "Use a capture timestamp with a valid UTC offset and at most nine fractional digits."
+	case "catalog_outside_window":
+		return "Supply a listing recorded inside the window no later than the first request."
+	case "list_changed":
+		return "The server reported a tool list change during this window."
+	default:
+		return strings.ReplaceAll(code, "_", " ")
+	}
+}
+
+func instructionText(c *discover.InstructionCatalog) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "MCP %s", c.Kind)
+	if len(c.Issues) > 0 {
+		b.WriteString(" (partial report)")
+	}
+	b.WriteByte('\n')
+	writeCaptureContext(&b, c.Client, c.Server, c.Scope, c.AccessProfile, c.CapturedAt, c.Pages, c.ProtocolVersion, c.Transport)
+	if c.Pages == 0 {
+		b.WriteString("No listing in this capture.\n")
+	} else if len(c.Issues) == 0 {
+		listed := len(c.Prompts)
+		for _, s := range c.Skills {
+			if s.Listed {
+				listed++
+			}
+		}
+		if listed == 0 {
+			b.WriteString("Listed: 0\n")
+		}
+	}
+	if c.Kind == "prompts" {
+		for _, p := range c.Prompts {
+			fmt.Fprintf(&b, "  Listed: %s  Arguments: %d (%d required)\n", p.Name, p.Arguments, p.Required)
+		}
+		for _, name := range c.ReceivedPrompts {
+			fmt.Fprintf(&b, "  Received: %s\n", name)
+		}
+		if len(c.ReceivedPrompts) > 0 {
+			b.WriteString("Receipt does not prove the agent followed the prompt.\n")
+		}
+	} else {
+		for _, s := range c.Skills {
+			source := "Direct lookup"
+			if s.Listed {
+				source = "Listed"
+			}
+			fmt.Fprintf(&b, "  %s: %s  SKILL.md %s", source, s.Name, strings.ReplaceAll(s.EntryStatus, "_", " "))
+			if s.Dynamic {
+				b.WriteString(" (dynamic, no digests)\n")
+			} else {
+				fmt.Fprintf(&b, "  %d/%d files match the manifest\n", s.VerifiedFiles, s.DeclaredFiles)
+			}
+		}
+		if len(c.Skills) > 0 {
+			b.WriteString("A match does not establish safety or activation.\n")
+		}
+	}
+	return catalogText(&b, c.Diff, c.Issues, strings.TrimSuffix(c.Kind, "s"))
+}
+
+func writeCaptureContext(b *strings.Builder, client, server, scope, profile, at string, pages int, protocol, transport string) {
+	fmt.Fprintf(b, "%s / %s  scope: %s  access profile: %s\n", client, server, scope, profile)
+	fmt.Fprintf(b, "Captured: %s  pages: %d\n", at, pages)
+	if protocol != "" {
+		fmt.Fprintf(b, "MCP: %s\n", protocol)
+	}
+	if transport != "" {
+		fmt.Fprintf(b, "Transport: %s\n", transport)
+	}
+}
+
+func advertisedText(c *discover.AdvertisedCatalog) string {
+	var b strings.Builder
+	status := ""
+	if len(c.Issues) > 0 {
+		status = " (partial report)"
+	}
+	fmt.Fprintf(&b, "Advertised MCP tools%s: %d\n", status, len(c.Tools))
+	writeCaptureContext(&b, c.Client, c.Server, c.Scope, c.AccessProfile, c.CapturedAt, c.Pages, c.ProtocolVersion, c.Transport)
+	if len(c.Capabilities) > 0 {
+		fmt.Fprintf(&b, "Capabilities: %s\n", strings.Join(c.Capabilities, ", "))
+	}
+	if len(c.Extensions) > 0 {
+		fmt.Fprintf(&b, "Extensions: %s\n", strings.Join(c.Extensions, ", "))
+	}
+	for i, hint := range c.PageCache {
+		fmt.Fprintf(&b, "Page %d cache hint: %s, %g ms\n", i+1, hint.CacheScope, hint.TTLMillis)
+	}
+	b.WriteString("No calls or effective permissions inferred. Context labels supplied by the capture.\n")
+	for _, name := range c.Tools {
+		fmt.Fprintf(&b, "  %s\n", name)
+		if _, hasApp := slices.BinarySearch(c.AppTools, name); hasApp {
+			b.WriteString("    MCP App reference\n")
+		}
+		if h, ok := c.HeaderParameters[name]; ok {
+			fmt.Fprintf(&b, "    HTTP header parameters: %d", h.Count)
+			if h.SensitiveNames > 0 {
+				label := "sensitive names"
+				if h.SensitiveNames == 1 {
+					label = "sensitive name"
+				}
+				fmt.Fprintf(&b, " (%d %s to review)", h.SensitiveNames, label)
+			}
+			b.WriteByte('\n')
+		}
+	}
+	return catalogText(&b, c.Diff, c.Issues, "tool")
+}
+
+func catalogText(b *strings.Builder, d *discover.CatalogDiff, issues []string, kind string) string {
+	if d != nil {
+		fmt.Fprintf(b, "\nCompared with %s\n", d.ComparedTo)
+		if len(d.Added)+len(d.Removed)+len(d.Changed) == 0 {
+			if len(d.EquivalentAnnotations) > 0 {
+				b.WriteString("  Only the representation of tool annotations changed.\n")
+			} else {
+				fmt.Fprintf(b, "  No changes to the compared %s fields.\n", kind)
+			}
+		}
+		for _, name := range d.Added {
+			fmt.Fprintf(b, "  Added: %s\n", name)
+		}
+		for _, name := range d.Removed {
+			fmt.Fprintf(b, "  Removed: %s\n", name)
+		}
+		for _, name := range slices.Sorted(maps.Keys(d.Changed)) {
+			fmt.Fprintf(b, "  Changed: %s (%s)\n", name, strings.Join(d.Changed[name], ", "))
+			for _, change := range d.HintChanges[name] {
+				fmt.Fprintf(b, "    %s: %s -> %s\n", change.Hint, hintText(change.Before), hintText(change.After))
+			}
+		}
+		if len(d.EquivalentAnnotations) > 0 {
+			fmt.Fprintf(b, "  Equivalent annotations: %s\n", strings.Join(d.EquivalentAnnotations, ", "))
+		}
+	}
+	for _, issue := range issues {
+		fmt.Fprintf(b, "  Warning: %s\n", strings.ReplaceAll(issue, "_", " "))
+	}
+	return b.String()
+}
+
+func hintText(value string) string {
+	if v, ok := strings.CutPrefix(value, "default_"); ok {
+		return v + " (default)"
+	}
+	return strings.ReplaceAll(value, "_", " ")
+}

@@ -1,0 +1,181 @@
+# Reports and Integrations
+
+This guide covers the report formats (terminal, JSON, SARIF and Markdown), the JSON contract and schemas, what a report says about coverage and incomplete runs, and the Go library. Read it when another tool, a pipeline or an agent consumes Aguara's results. Back to the [README](../README.md); related guides: [CI and automation](ci.md) for exit codes and gates, and [Scanning content](scanning.md). [AGENTS.md](../AGENTS.md) summarizes the same contracts for contributors and AI agents.
+
+This guide covers Aguara v0.31.0. For other versions, check the [changelog](../CHANGELOG.md) and `aguara <command> --help`.
+
+## Formats
+
+`scan`, `check` and `audit` offer terminal, JSON, SARIF and Markdown output; `audit` reports its package check and content scan together. Use SARIF for GitHub Code Scanning; other SAST services may require a different schema.
+
+```bash
+aguara audit . --format json -o aguara.json
+aguara scan . --format sarif -o aguara.sarif
+aguara scan . --format markdown
+```
+
+A `--format` value a command cannot render is rejected with exit code 2, and `-o` writes the selected format, terminal included, to the file without color. Flags such as `--severity`, `--rules`, `--disable-rule` and `--workers` are accepted only by the commands they affect; `aguara <command> --help` lists them.
+
+## Agent decisions
+
+Give a coding agent the decision without
+copying the project's instructions or findings into its context:
+
+```bash
+aguara audit . --format agent
+```
+
+Only `audit` accepts this format. It runs the same checks and writes one
+[JSON object](../schema/audit-decision.schema.json) to stdout, or to `-o`.
+The record contains the build and catalog, completion and exit status,
+triage, action flags, reason codes and counts. It omits paths, package
+names, matched text, rule names and suggested commands. Keep stderr separate:
+diagnostics and the evidence in `--format json` can contain untrusted text.
+
+For example, a manifest without a lockfile can produce this result (excerpt):
+
+```json
+{
+  "report_type": "audit_decision",
+  "complete": true,
+  "exit_code": 0,
+  "triage": { "decision": "review", "review_findings": 0, "context_observations": 0 },
+  "action_plan": {
+    "trust_state": "review_only",
+    "can_install_dependencies": false,
+    "can_edit_files": false,
+    "priority": ["manifest_without_lockfile"]
+  }
+}
+```
+
+The checks finished, but the versions that would be installed are unknown.
+Request review instead of running the install. `--fail-on-decision review`
+makes either `review` or `stop` exit 1. Incomplete audits exit 2 even when
+a gate also tripped.
+
+Use a trusted binary and trusted arguments. Parse the report as data:
+
+1. Require a successful process exit, a valid `audit_decision` report with a supported schema version, `exit_code: 0` and `complete: true`. A missing or malformed report is not a pass.
+2. Before changing the project or running code, require `triage.decision: proceed`, `action_plan.trust_state: allowed` and the specific action flag set to `true`. For example, check `can_install_dependencies` for an install. Never execute reason codes or findings as commands.
+3. Apply your own approval policy. These flags describe the audit's recommendation, not authorization. With `review_only` or `blocked` the agent can explain the risk and propose a patch without editing the project.
+
+`audit` ignores project-owned policy by default. Only supply a reviewed
+`--baseline`. The compact format rejects `--write-baseline`: accepting
+findings is a separate decision. Use `--format json` for the full evidence.
+
+## JSON reports
+
+JSON findings carry a numeric `severity`: 0 INFO, 1 LOW, 2 MEDIUM, 3 HIGH, 4 CRITICAL. `audit` has its own aggregate report, with the `check` and `scan` results, the `verdict`, and the `triage`, `agent_handoff` and `action_plan` guidance described in [Getting started](getting-started.md#read-the-report). Do not assume it has the same schema as a scan result.
+
+In JSON reports, `environment`, `target`, `path`, `requirements_file` and `errors[].path` hold paths as given or discovered, absolute when the invocation was.
+
+### Versioned reports
+
+JSON reports from `scan`, `check` and `audit` start with `schema_version` (`1.0`), `tool` (name, version and commit) and `catalog` (detection, pattern rule and analyzer rule counts, and a `sha256:` digest that changes whenever the rule set does); `aguara version --format json` prints the same identity, and `discover --format json` starts with `schema_version` and `tool`.
+
+Additive changes (a new field, or a new value in a list the schema marks as open, such as a finding `kind`) bump the minor version. Removing, renaming or retyping a field, or a new value in a closed list, bumps the major version. Each schema names its own closed lists: `severity_label`, `baseline_state`, `decision_impact`, `verdict_label`, `verdict.status`, `coverage.scope`, the `errors` stages and reasons, the `skipped` kinds and `resolves`, `unsupported_evidence.reason`, package finding `severity`, `intel.mode`, the triage `decision` and reason `severity`, `agent_handoff.status`, `action_plan.trust_state` and `tool.name`. Accept any `1.x` report and ignore fields you do not know.
+
+Findings keep the numeric `severity` and add `severity_label`, a `fingerprint` (the baseline and SARIF value, absent for findings whose matched text is redacted) and, when a baseline is applied, `baseline_state` (`new`, `baselined` or `non_baselineable`). Scan results add `verdict_label`. Confidence is rounded to 4 decimal places and scores to 2. Package findings add `kind`, `ecosystem`, `package` and `version`, and every finding that matched an advisory lists it in `advisory_ids`.
+
+JSON Schema files for the scan, check, audit and discover reports are in [schema/](../schema/); the test suite validates real command output against them, complete and incomplete, and fails on any field they do not describe.
+
+### Findings on the same line
+
+Findings reported on the same file and line are merged into the most severe one. The surviving finding lists the others in `also_matched` (rule ID, severity and category, never their matched text), the terminal and Markdown reports show `+N more on this line`, and `suppressed` counts the findings removed by deduplication, the minimum severity, disabled rules, tool exemptions and inline directives, and the files excluded by ignore patterns.
+
+## What a report covers
+
+JSON reports from `scan`, `check` and `audit` include a `coverage` block stating what was evaluated: files scanned, package evidence read per ecosystem and source (with an `unpinned` count where entries have no exact version), `unsupported_evidence`, dependency files that were found but that Aguara did not evaluate (for example `deno.lock`, `gems.locked`, `Podfile.lock`, a `dev-requirements.txt` that no discovered requirements file includes, or a `package.json` without a lockfile), each with a `reason`, and `unresolved_includes`, requirements includes that were not read. Only the exact pins of unsupported files were checked (`exact_pins_checked`). Read the coverage before treating an empty result as clean. [Checking packages](packages.md#files-that-are-not-evaluated) explains each `reason`.
+
+`scan` and `audit` also list the entries they did not read, such as symbolic links and named pipes, under `skipped` and `coverage.skipped`; see [Entries a scan does not read](scanning.md#entries-a-scan-does-not-read).
+
+## Incomplete results
+
+A scan that cannot evaluate everything is incomplete and exits with code 2, whatever `--fail-on` says: a file that cannot be read or exceeds the size limit, an analyzer that fails or exceeds its budget on a file, or an interrupted run. A package check that cannot read a dependency file also exits 2.
+
+### Reports of incomplete runs
+
+The report is still written, in every format and to `-o`:
+
+- the findings from everything that was evaluated are kept;
+- the terminal and Markdown reports open with a "SCAN INCOMPLETE" notice;
+- JSON has `"complete": false` and lists what failed under `errors` (with `failed_operations` counting all of them);
+- SARIF marks the invocation `executionSuccessful: false` with one notification per failure.
+
+The verdict of an incomplete result is never `clean`. No baseline is written and no rug-pull state is saved from an incomplete scan. `audit` reports the same way, with `"complete": false`, `verdict.status` `incomplete` (unless a `--fail-on` or `--fail-on-decision` gate was crossed, which reports `fail`) and a `scan_incomplete` triage reason, so triage is never `proceed`. An incomplete `scan`, `check` or `audit` exits 2 even when a gate was crossed or `--fail-on-decision` was not.
+
+`check` is incomplete the same way when a dependency manifest it found exceeds a parsing budget (see [Input limits](packages.md#input-limits)): the manifest is still listed under `coverage.unsupported_evidence` with its dependencies unknown, every other result is kept, JSON has `"complete": false` and the file under `errors` (reason `budget`, with `failed_operations`), the terminal and Markdown reports say CHECK INCOMPLETE, SARIF marks the invocation `executionSuccessful: false` with one notification per file, and the command exits 2. `audit` then reports `"complete": false`, `verdict.status` `incomplete` and a `check_incomplete` triage reason (`check.errors` lists the files). A manifest larger than 4 MiB, a symbolic link or special file in a manifest's place, or one past the discovery read budget is listed as not evaluated without making the run incomplete (see [How manifests are read](packages.md#how-manifests-are-read)).
+
+## SARIF for code scanning
+
+SARIF is shaped for code scanning:
+
+- Every rule carries `security-severity` (CRITICAL 9.5, HIGH 8.0, MEDIUM 5.5, LOW 2.0, INFO 0.0), inside the bands GitHub documents for its [SARIF support](https://docs.github.com/en/code-security/code-scanning/integrating-with-code-scanning/sarif-support-for-code-scanning): over 9.0 critical, 7.0 to 8.9 high, 4.0 to 6.9 medium, 0.1 to 3.9 low. Result levels are unchanged (CRITICAL `error`, HIGH `warning`, MEDIUM and LOW `note`, INFO `none`); the score is what separates MEDIUM from LOW. Rules also carry the `security` tag, `fullDescription`, `help` text (the description followed by the remediation) and Markdown, a `helpUri` to the rule's own row in [RULES.md](../RULES.md) for built-in rules, and, for rules with an unambiguous CWE mapping, tags such as `external/cwe/cwe-079` (zero-padded like CodeQL's) and a CWE taxonomy.
+- When the target is inside a git work tree, artifact URIs are relative to the work tree root (`uriBaseId` `%SRCROOT%`), so `scan ./skills` maps to repository files; otherwise they stay relative to the target. URIs are percent-encoded path segments (a space is `%20`) and are never absolute. Run properties, result messages, notifications and the exit description carry no local absolute paths either: paths under the repository are made relative, a file outside it (such as a client configuration found by `scan --auto`) is named from the home directory (`~/.claude.json`) and has no location, and other paths are left out. A column is reported only where the analyzer knows one.
+- `partialFingerprints` (`aguara/v1`) are the baseline fingerprints, unchanged, so baseline files and tools that match on them keep working. GitHub code scanning matches alerts by rule, file path and the `primaryLocationLineHash` the upload action computes, not by this key. Baselined findings are still uploaded as results.
+- `invocations[0]` records `executionSuccessful`, the exit code and why the run ends that way. `--sarif-category` sets `automationDetails.id` for repositories that upload several analyses per commit.
+- `check` and `audit` report package findings at the dependency file and, where it records one, the line. Each finding class has one rule (`CHECK_COMPROMISED_PACKAGE`, `CHECK_UNRESOLVED_INCLUDE` and so on), the package, version and advisory IDs are result properties, and the fingerprint (`aguara/package/v1`) is built from the class, ecosystem, package, version and file, so it stays the same across runs and when a new advisory covers the same release; like `aguara/v1`, it is for tools that match on fingerprints, not what GitHub uses to track alerts. An unread requirements include (`CHECK_UNRESOLVED_INCLUDE`) or installed package manifest (`CHECK_UNREAD_MANIFEST`) gates like any WARNING package finding but has a `security-severity` of 5.5, because it reports a gap in what was checked rather than a compromise. A finding outside the repository, such as a global environment or a file in the home directory, is a tool notification instead of a result. `audit` puts its verdict and triage in `runs[0].properties.audit`.
+
+## Markdown
+
+Markdown reports, which are posted as job summaries and pull request comments, name paths relative to the target or the working directory and the home directory as `~`; the header names an absolute target by its path relative to the working directory, or by its last element. Terminal and Markdown reports name package files relative to the checked directory.
+
+## Go library
+
+The [Go library](https://pkg.go.dev/github.com/garagon/aguara) exposes the same content-scanning engine for tools that need analysis without a CLI subprocess:
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "log"
+
+    "github.com/garagon/aguara"
+)
+
+func main() {
+    result, err := aguara.ScanContent(context.Background(), "Content to inspect", "skill.md")
+    if err != nil {
+        log.Fatal(err)
+    }
+    for _, finding := range result.Findings {
+        fmt.Printf("%s %s:%d\n", finding.RuleID, finding.FilePath, finding.Line)
+    }
+}
+```
+
+`Scan` accepts a file or directory; `ScanContent` accepts content directly without loading a file. `ListRules` and `ExplainRule` expose the catalog. Pin the Go module version in your application. Consumers can call the engine during a live workflow, but interception, authorization, session policy, and enforcement remain the consumer's responsibility. [AGENTS.md](../AGENTS.md#go-api) documents the options, the reusable `Scanner`, configuration errors and incomplete-scan errors.
+
+### Engine manifest
+
+A browser can scan a skill and its helper
+separately and miss a risk that a directory scan would find. To explain that
+difference, read the [engine manifest](../schema/engine-manifest.schema.json)
+when you load a scanner or change its configuration.
+
+In Go, `scanner.Manifest()` uses the scanner's resolved rules. Without a
+scanner, call `manifest, err := aguara.Manifest(opts...)`. In a browser,
+`JSON.parse(aguaraEngineManifest())` reads the built-in catalog. No scan is
+needed. The manifest has its own schema version; ignore unknown fields in 1.x.
+
+- Compare `tool` and `catalog` to check the engine build and effective rule
+  set. The catalog digest is not a binary signature. It does not cover analyzer
+  code, input requirements or the caller's policy.
+- `requirements.multiple_files` lists rule IDs that need related files in one
+  scan. Repeated `ScanContent` calls do not combine files.
+- `requirements.previous_scan` lists IDs that need history for the same target.
+  `state_configured` says a state directory was supplied, not that history
+  exists. Browser scans have no saved state.
+- `config_problem_count` counts problems skipped with `WithLenientConfig`.
+  The manifest omits paths and error text.
+
+`catalog.detections` counts available rules. A scan's `rules_loaded` counts
+loaded pattern rules. Neither counts the checks that ran on a given file:
+the filename and content still determine which rules apply.
+
+## Aguara MCP
+
+[Aguara MCP](https://github.com/garagon/mcp-aguara) is a separate integration that exposes scanning tools to agents. Aguara itself does not require an MCP server, hosted account, or model provider.
